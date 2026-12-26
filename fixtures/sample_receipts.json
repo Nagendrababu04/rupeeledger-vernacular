@@ -1,0 +1,22 @@
+{
+  "history_prices": {
+    "rice 5kg": 290.0,
+    "milk 1l": 56.0
+  },
+  "cases": [
+    {
+      "name": "clean_bill",
+      "items": [
+        {"name": "Milk 1L", "qty": 1, "unit_price": 56.0}
+      ]
+    },
+    {
+      "name": "duplicate_and_drift_bill",
+      "items": [
+        {"name": "Rice 5kg", "qty": 1, "unit_price": 320.0},
+        {"name": "Rice 5kg", "qty": 1, "unit_price": 320.0},
+        {"name": "Milk 1L", "qty": 2, "unit_price": 62.0}
+      ]
+    }
+  ]
+}
