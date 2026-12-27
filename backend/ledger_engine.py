@@ -20,7 +20,7 @@ def audit_items(current_items: list[dict], history_prices: dict[str, float] | No
             flags.append({"type": "duplicate", "item": name, "impact": line_total})
             potential_savings += line_total
 
-        if key in history_prices and price > history_prices[key]:
+        if seen[key] == 1 and key in history_prices and price > history_prices[key]:
             drift = round((price - history_prices[key]) * qty, 2)
             flags.append({
                 "type": "price_drift",
