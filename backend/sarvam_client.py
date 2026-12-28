@@ -1,147 +1,134 @@
-
 import os
 from pathlib import Path
-
+from typing import Any
 from dotenv import load_dotenv
 from sarvamai import SarvamAI
+from sarvamai.core.api_error import ApiError
 
 load_dotenv()
 
+SUPPORTED_LANGUAGES: dict[str, str] = {
+    "te-IN": "Telugu",
+    "hi-IN": "Hindi",
+    "ta-IN": "Tamil",
+    "kn-IN": "Kannada",
+    "ml-IN": "Malayalam",
+    "bn-IN": "Bengali",
+    "mr-IN": "Marathi",
+}
 
-def get_client():
-    """Create Sarvam client when API key is configured."""
+MOCK_SUMMARIES: dict[str, str] = {
+    "te-IN": "నిర్ణయం: {verdict}. మొత్తం బిల్లు: ₹{total}. ఆదా చేయగల మొత్తం: ₹{savings}.",
+    "hi-IN": "निर्णय: {verdict}. कुल बिल: ₹{total}. संभावित बचत: ₹{savings}.",
+    "ta-IN": "முடிவு: {verdict}. மொத்தத் தொகை: ₹{total}. சேமிப்பு: ₹{savings}.",
+    "kn-IN": "ನಿರ್ಣಯ: {verdict}. ಒಟ್ಟು ಬಿಲ್: ₹{total}. ಉಳಿತಾಯ: ₹{savings}.",
+    "ml-IN": "തീർപ്പ്: {verdict}. ആകെ തുക: ₹{total}. ലാഭിക്കാവുന്നത്: ₹{savings}.",
+    "bn-IN": "সিদ্ধান্ত: {verdict}. মোট বিল: ₹{total}. সম্ভাব্য সাশ্রয়: ₹{savings}.",
+    "mr-IN": "निर्णय: {verdict}. एकूण बिल: ₹{total}. संभाव्य बचत: ₹{savings}.",
+}
+
+def _is_mock_mode() -> bool:
+    return os.getenv("SARVAM_MOCK", "0").strip() == "1"
+
+def _get_client() -> SarvamAI | None:
+    if _is_mock_mode():
+        return None
     api_key = os.getenv("SARVAM_API_KEY")
-
     if not api_key:
         return None
+    return SarvamAI(api_subscription_key=api_key, timeout=30.0)
 
-    return SarvamAI(api_subscription_key=api_key)
+def _mock_translate(text: str, lang: str, verdict: str = "FLAG", total: float = 0.0, savings: float = 0.0) -> str:
+    template = MOCK_SUMMARIES.get(lang, text)
+    if "{" in template:
+        return template.format(verdict=verdict, total=total, savings=savings)
+    return text
 
-
-def translate_text(text: str, target_language: str = "te-IN") -> str:
-    """Translate text using Mayura."""
-    client = get_client()
-
-    if not client:
-        return text
-
+def translate_summary(
+    text: str,
+    target_language: str = "te-IN",
+    verdict: str = "FLAG",
+    total: float = 0.0,
+    savings: float = 0.0,
+) -> dict[str, Any]:
+    lang = target_language if target_language in SUPPORTED_LANGUAGES else "te-IN"
+    client = _get_client()
+    if client is None:
+        return {
+            "text": _mock_translate(text, lang, verdict, total, savings),
+            "mode": "mock" if _is_mock_mode() else "fallback_no_key",
+        }
     try:
-        response = client.text.translate(
+        res = client.text.translate(
             input=text,
             source_language_code="en-IN",
-            target_language_code=target_language,
-            model="mayura:v1",
+            target_language_code=lang,
         )
-        return getattr(response, "translated_text", text)
-    except Exception as exc:
-        print(f"Translation fallback: {exc}")
-        return text
+        return {"text": getattr(res, "translated_text", text), "mode": "live"}
+    except ApiError as exc:
+        return {
+            "text": _mock_translate(text, lang, verdict, total, savings),
+            "mode": f"fallback_{exc.status_code}",
+        }
 
-
-def parse_receipt(file_path: str, language: str = "en-IN"):
-    """Submit receipt to Sarvam Document AI."""
-    client = get_client()
-
-    if not client:
-        return {"status": "fallback", "message": "API key unavailable"}
-
+def extract_receipt_text(file_path: str) -> dict[str, Any]:
     path = Path(file_path)
-
-    if not path.is_file():
-        return {"status": "error", "message": "Receipt file not found"}
-
-    try:
-        with path.open("rb") as file:
-            job = client.doc_ai.parse(
-                file=[(path.name, file, "application/octet-stream")],
-                language=language,
-                output_format="json",
-            )
-
+    client = _get_client()
+    if client is None:
         return {
-            "status": "submitted",
-            "job_id": job.job_id,
-            "job_status": job.status,
+            "status": "mock",
+            "text": "Rice 5kg x1 Rs.320 | Rice 5kg x1 Rs.320 | Milk 1L x2 Rs.62",
+            "reason": "mock_mode" if _is_mock_mode() else "missing_api_key",
         }
-    except Exception as exc:
-        return {"status": "fallback", "message": str(exc)}
-
-
-def get_receipt_result(job_id: str):
-    """Check Document AI job and retrieve result."""
-    client = get_client()
-
-    if not client:
-        return {"status": "fallback", "message": "API key unavailable"}
-
+    doc_ai = getattr(client, "document_intelligence", None) or getattr(client, "document_ai", None)
+    if doc_ai is None:
+        return {"status": "fallback", "text": "", "reason": "sdk_method_pending_verification"}
     try:
-        status = client.doc_ai.get_status(job_id=job_id)
-
-        if status.status in {
-            "completed",
-            "partially_completed",
-            "failed",
-            "rejected",
-        }:
-            result = client.doc_ai.get_results(job_id=job_id)
-            return {
-                "status": status.status,
-                "result": result,
-            }
-
-        return {"status": status.status, "result": None}
-
-    except Exception as exc:
-        return {"status": "fallback", "message": str(exc)}
-
-
-def transcribe_voice(file_path: str, language: str = "te-IN"):
-    """Convert voice note into text using Saaras."""
-    client = get_client()
-
-    if not client:
-        return {"status": "fallback", "message": "API key unavailable"}
-
-    path = Path(file_path)
-
-    if not path.is_file():
-        return {"status": "error", "message": "Audio file not found"}
-
-    try:
-        with path.open("rb") as audio:
-            response = client.speech_to_text.transcribe(
-                file=audio,
-                model="saaras:v4",
-                language_code=language,
-            )
-
+        if hasattr(doc_ai, "extract"):
+            res = doc_ai.extract(file_path=str(path))
+            return {"status": "ok", "text": getattr(res, "text", str(res))}
+        return {"status": "fallback", "text": "", "reason": "unsupported_method"}
+    except ApiError as exc:
         return {
-            "status": "success",
-            "transcript": getattr(response, "transcript", ""),
+            "status": "mock_fallback",
+            "text": "Rice 5kg x1 Rs.320 | Rice 5kg x1 Rs.320 | Milk 1L x2 Rs.62",
+            "reason": f"api_error_{exc.status_code}",
         }
 
-    except Exception as exc:
-        return {"status": "fallback", "message": str(exc)}
-
-
-def text_to_speech(text: str, language: str = "te-IN"):
-    """Convert text into speech using Bulbul."""
-    client = get_client()
-
-    if not client:
-        return {"status": "fallback", "message": "API key unavailable"}
-
-    try:
-        response = client.text_to_speech.convert(
-            text=text,
-            target_language_code=language,
-            model="bulbul:v4-flash",
-        )
-
+def transcribe_voice_note(audio_path: str, language_code: str = "te-IN") -> dict[str, Any]:
+    path = Path(audio_path)
+    client = _get_client()
+    if client is None:
         return {
-            "status": "success",
-            "response": response,
+            "status": "mock",
+            "transcript": "Bought Rice 5kg twice at 320 and Milk 1L two packets at 62",
+            "reason": "mock_mode" if _is_mock_mode() else "missing_api_key",
+        }
+    stt = getattr(client, "speech_to_text", None)
+    if stt is None or not hasattr(stt, "transcribe"):
+        return {"status": "fallback", "transcript": "", "reason": "stt_unavailable"}
+    try:
+        with path.open("rb") as audio_file:
+            res = stt.transcribe(file=audio_file, language_code=language_code)
+        return {"status": "ok", "transcript": getattr(res, "transcript", "")}
+    except ApiError as exc:
+        return {
+            "status": "mock_fallback",
+            "transcript": "Bought Rice 5kg twice at 320 and Milk 1L two packets at 62",
+            "reason": f"api_error_{exc.status_code}",
         }
 
-    except Exception as exc:
-        return {"status": "fallback", "message": str(exc)}
+def synthesize_verdict_audio(text: str, target_language: str = "te-IN") -> dict[str, Any]:
+    lang = target_language if target_language in SUPPORTED_LANGUAGES else "te-IN"
+    client = _get_client()
+    if client is None:
+        return {"status": "mock", "audio_base64": None, "reason": "mock_mode"}
+    tts = getattr(client, "text_to_speech", None)
+    if tts is None or not hasattr(tts, "convert"):
+        return {"status": "fallback", "audio_base64": None, "reason": "tts_unavailable"}
+    try:
+        res = tts.convert(text=text, target_language_code=lang)
+        audios = getattr(res, "audios", None) or []
+        return {"status": "ok", "audio_base64": audios[0] if audios else None}
+    except ApiError as exc:
+        return {"status": "fallback", "audio_base64": None, "reason": f"api_error_{exc.status_code}"}

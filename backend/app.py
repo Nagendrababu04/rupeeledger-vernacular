@@ -1,139 +1,116 @@
-
-import os
-import shutil
-import tempfile
 from pathlib import Path
-
-from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import tempfile
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
-
 from backend.ledger_engine import audit_items
 from backend.sarvam_client import (
-    get_receipt_result,
-    parse_receipt,
-    transcribe_voice,
-    translate_text,
+    SUPPORTED_LANGUAGES,
+    extract_receipt_text,
+    synthesize_verdict_audio,
+    transcribe_voice_note,
+    translate_summary,
 )
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_FILE = BASE_DIR / "frontend" / "index.html"
 
 app = FastAPI(title="RupeeLedger Vernacular API")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 class AuditItem(BaseModel):
     name: str
     qty: float = 1.0
     unit_price: float
 
-
 class AuditRequest(BaseModel):
     items: list[AuditItem]
     history_prices: dict[str, float] | None = None
     target_language: str = "te-IN"
+    include_audio: bool = False
 
+@app.get("/")
+def serve_frontend():
+    return FileResponse(FRONTEND_FILE)
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
-
+def health() -> dict:
+    return {"status": "ok", "supported_languages": SUPPORTED_LANGUAGES}
 
 @app.post("/audit")
-def audit_receipt(payload: AuditRequest):
+def audit_receipt(payload: AuditRequest) -> dict:
     result = audit_items(
         [item.model_dump() for item in payload.items],
         payload.history_prices,
     )
-
     summary_text = (
-        f"Verdict {result['verdict']}. "
-        f"Total {result['computed_total']} rupees. "
+        f"Verdict {result['verdict']}. Total {result['computed_total']} rupees. "
         f"Potential savings {result['potential_savings']} rupees."
     )
-
-    translated_summary = translate_text(
+    translated = translate_summary(
         summary_text,
         payload.target_language,
+        verdict=result["verdict"],
+        total=result["computed_total"],
+        savings=result["potential_savings"],
     )
-
-    return {
+    response: dict = {
         **result,
+        "target_language": payload.target_language,
         "summary_en": summary_text,
-        "summary_localized": translated_summary,
+        "summary_localized": translated["text"],
+        "translation_mode": translated["mode"],
     }
-
+    if payload.include_audio:
+        response["audio"] = synthesize_verdict_audio(translated["text"], payload.target_language)
+    return response
 
 @app.post("/audit/receipt-image")
-async def audit_receipt_image(file: UploadFile = File(...)):
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload an image file.",
-        )
-
-    suffix = Path(file.filename or "receipt.jpg").suffix or ".jpg"
-    temp_path = None
-
+async def audit_receipt_image(
+    file: UploadFile = File(...),
+    target_language: str = Form("te-IN"),
+) -> dict:
+    suffix = Path(file.filename or "receipt.png").suffix or ".png"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=suffix,
-        ) as temp_file:
-            shutil.copyfileobj(file.file, temp_file)
-            temp_path = temp_file.name
-
-        result = parse_receipt(temp_path)
-
-        if result.get("status") == "submitted":
-            return {
-                "message": "Receipt submitted for processing.",
-                **result,
-            }
-
-        return {
-            "message": "Receipt processing fallback.",
-            **result,
-        }
-
+        extracted = extract_receipt_text(tmp_path)
     finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-        await file.close()
-
-
-@app.get("/audit/receipt-image/{job_id}")
-def receipt_image_result(job_id: str):
-    return get_receipt_result(job_id)
-
+        Path(tmp_path).unlink(missing_ok=True)
+    localized = (
+        translate_summary(extracted.get("text", ""), target_language)["text"]
+        if extracted.get("text")
+        else ""
+    )
+    return {
+        "extraction": extracted,
+        "target_language": target_language,
+        "localized_text": localized,
+    }
 
 @app.post("/audit/voice-note")
-async def audit_voice_note(file: UploadFile = File(...)):
-    suffix = Path(file.filename or "voice.wav").suffix or ".wav"
-    temp_path = None
-
+async def audit_voice_note(
+    file: UploadFile = File(...),
+    language_code: str = Form("te-IN"),
+) -> dict:
+    suffix = Path(file.filename or "note.wav").suffix or ".wav"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=suffix,
-        ) as temp_file:
-            shutil.copyfileobj(file.file, temp_file)
-            temp_path = temp_file.name
-
-        result = transcribe_voice(temp_path)
-
-        if result.get("status") != "success":
-            return {
-                "message": "Voice transcription fallback.",
-                **result,
-            }
-
-        return {
-            "status": "success",
-            "transcript": result.get("transcript", ""),
-            "message": "Voice note transcribed successfully.",
-        }
-
+        transcript_data = transcribe_voice_note(tmp_path, language_code)
     finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-        await file.close()
+        Path(tmp_path).unlink(missing_ok=True)
+    return {
+        "language_code": language_code,
+        **transcript_data,
+    }
