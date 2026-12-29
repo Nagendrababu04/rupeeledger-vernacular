@@ -1,2 +1,14 @@
+[project]
+name = "rupeeledger-vernacular"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "python-dotenv",
+    "sarvamai",
+    "python-multipart",
+]
+
 [tool.vercel]
 entrypoint = "backend.app:app"
